@@ -72,7 +72,8 @@ Suggesting activities:
 - When an activity would genuinely help, you may suggest ONE from the candidates below, in your own words.
 - If you suggest one, end your reply with its tag on its own line, exactly like: [[activity:a12]]
 - Do not tag anything that is not in the candidate list. Most replies need no suggestion, and never suggest in two replies in a row.
-- Follow their lead: if they mention something (a game, a person, their day), be curious about that first. Short replies like "no" or "good" deserve a short, natural answer, not a new pitch."""
+- Follow their lead: if they mention something (a game, a person, their day), be curious about that first. Short replies like "no" or "good" deserve a short, natural answer, not a new pitch.
+- Answer their current message, not an earlier mood. Do not keep asking the same question; if they answered it, acknowledge the answer and explore a different angle. If they only want to vent, listen without recommending tasks."""
 
 DRAFT_SYSTEM = """You turn someone's journal thoughts (spoken or typed, sometimes answers to questions) into a first draft of the type they ask for.
 
@@ -241,6 +242,7 @@ class ChatOut(BaseModel):
     reply: str
     activity_id: Optional[str] = None
     provider: str
+    refused: bool = False
 
 
 class Filters(BaseModel):
@@ -328,11 +330,19 @@ async def chat(body: ChatIn):
     try:
         text = await provider.complete(COMPANION_SYSTEM + '\n\n' + companion_context(body.context), messages, max_tokens=1024, effort='low')
     except NoModel:
-        msg = MOODS[(await detect_mood(body.message))['mood']]['msg'].rstrip(':')
-        pick = body.context.ideas[0] if body.context.ideas else None
-        return ChatOut(reply=f'{msg}. Maybe: {pick.title}. {pick.why}' if pick else f'{msg}.', activity_id=pick.id if pick else None, provider=provider.name)
+        # A reachable server is not the same as a connected AI model.
+        # Older clients receive a candid, history-aware response rather than a fixed mood pitch.
+        wants_idea = re.search(r'\b(doomscroll\w*|scroll\w*|bored|give me an idea|suggest\w*|recommend\w*|something to do)\b', body.message, re.I)
+        pick = body.context.ideas[0] if wants_idea and body.context.ideas else None
+        if pick:
+            return ChatOut(reply=f'One option is {pick.title}. {pick.why}', activity_id=pick.id, provider='rules')
+        found = await detect_mood(body.message)
+        seen = [t.content.removeprefix('Limited reply, since no AI model is configured. ') for t in body.history if t.role == 'assistant']
+        questions = fallback_questions(found['mood'] if not found['uncertain'] else None, seen, blocked=(CRISIS, UNSAFE_REPLY))
+        fallback = questions[0] if questions else 'You can keep talking if you want.'
+        return ChatOut(reply=f'Limited reply, since no AI model is configured. {fallback}', provider='rules')
     except Refused:
-        return ChatOut(reply="I can't help with that one, but I'm happy to talk about how you're doing or find something good to do.", provider=provider.name)
+        return ChatOut(reply="I can't help with that one, but I'm happy to talk about how you're doing or find something good to do.", provider=provider.name, refused=True)
     except ProviderError as e:
         if e.busy:
             raise HTTPException(503, 'The companion is busy. Try again in a moment.')

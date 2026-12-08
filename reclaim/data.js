@@ -247,24 +247,26 @@ function pick(arr) { return arr[Math.floor(Math.random() * arr.length)]; }
 
 // Turning down the last suggestion ("I can't", "not now", "something else").
 const REJECT = /\b(can'?t|cannot|won'?t|no thanks|nah|not (now|today|really|feeling it|for me)|don'?t (want|feel like)|something else|another one|different idea|not possible|no$)/i;
-const FOLLOW_UP = {
-  scroll: 'What usually happens right before you start scrolling: boredom, avoiding something, or just habit?',
-  lonely: 'Who is someone you would actually like to hear from this week?',
-  anxious: 'What is the one thing on your mind that feels biggest right now?',
-  tired: 'Is it sleepy-tired or drained-tired? They need different kinds of rest.',
-  low: 'Do you want to talk it through, or would something small and kind for yourself help more?',
-  default: 'I am listening. What would make the next hour feel a little better?'
+// A fallback is deliberately limited: respond to the current message and
+// use earlier text only to choose a different, neutral question.
+const LISTEN_PROMPTS = {
+  anxious: ['That sounds stressful. What part of it is weighing on you most?', 'I hear you. What feels uncertain about this?', 'What has this experience been like for you?', 'Is there a particular moment that brought these feelings up?'],
+  low: ['That sounds heavy. What is it like for you right now?', 'I hear you. Is there something about this you wish people understood?', 'What has been on your mind about this lately?'],
+  lonely: ['That sounds lonely. What kind of connection have you been missing?', 'What does feeling understood mean to you right now?', 'When do you notice that distance most?'],
+  default: ['I am listening. What part of that has stayed with you?', 'What does that mean to you?', 'What was that like for you?', 'Which part feels important to talk about?', 'I hear you. You can tell me more in your own words.', 'Take your time. There is no need to answer a question.']
 };
-
-// ctx: { history: earlier messages in this chat, notes: remembered notes, suggest({ mood, filters, avoid }), person(), ideaById(id) }
+function nextListeningReply(intent, history) {
+  const said = new Set(history.filter(m => m.role === 'assistant').map(m => m.content.trim().toLowerCase()));
+  const pool = [...(LISTEN_PROMPTS[intent] || []), ...LISTEN_PROMPTS.default];
+  return pool.find(q => !said.has(q.toLowerCase())) || 'I am here to listen if you want to keep talking.';
+}
 function localReply(text, ctx) {
   const history = ctx.history || [];
   const r = composeReply(text, ctx, history);
-  // Never say the exact same thing twice in a row.
-  const prev = [...history].reverse().find(m => m.role === 'assistant')?.content;
-  if (r.content === prev) {
-    const a = ctx.suggest({ filters: memoryFilters(ctx.notes || []) });
-    return { ...r, content: a ? `Let me try something different: how about “${a.title}”? ${a.dur} minutes. ${a.why}` : 'Tell me a little more, and I will try to be more useful.', actions: a ? [{ label: `Try: ${a.title}`, a: 'activity', v: a.id }] : [] };
+  if (CRISIS.test(text)) return r;
+  const said = new Set(history.filter(m => m.role === 'assistant').map(m => m.content.trim().toLowerCase()));
+  if (said.has(r.content.trim().toLowerCase())) {
+    return { ...r, content: nextListeningReply(INTENTS.find(i => i.re.test(text))?.id, history), actions: [] };
   }
   return r;
 }
@@ -282,10 +284,8 @@ function composeReply(text, ctx, history) {
   if (hobby) learned.push({ key: 'like:' + hobby, text: `Enjoys ${hobby}`, say: `you enjoy ${hobby}`, set: null, until: 0 });
   const filters = memoryFilters([...(ctx.notes || []), ...learned]);
   const ownIntent = INTENTS.find(i => i.re.test(text))?.id;
-  // A real sentence with no clear topic continues the previous message's topic; short replies never inherit one.
-  const prevUser = [...history].reverse().find(m => m.role === 'user');
-  const carried = !ownIntent && text.trim().split(/\s+/).length >= 4 && prevUser ? INTENTS.find(i => i.re.test(prevUser.content))?.id : undefined;
-  const intent = ownIntent || carried || 'default';
+  // Never inherit an earlier mood for unrelated or unrecognized messages.
+  const intent = ownIntent || 'default';
   const moodFor = { scroll: 'restless', lonely: 'lonely', anxious: 'anxious', tired: 'tired', low: 'low', good: 'good' };
   const suggest = extra => ctx.suggest({ mood: moodFor[intent], filters: { ...filters, ...extra }, avoid: shownTitles });
   const btn = a => (a ? [{ label: `Try: ${a.title}`, a: 'activity', v: a.id }, { label: 'Something else', a: 'quickSay', v: 'Something else' }] : []);
@@ -304,6 +304,7 @@ function composeReply(text, ctx, history) {
   if (lastIdea && ownIntent === 'yes') {
     return { content: `Great. Tap “Try” to start “${lastIdea.title}”, and come back and tell me how it went.`, actions: [{ label: `Try: ${lastIdea.title}`, a: 'activity', v: lastIdea.id }], learned };
   }
+  if (/\b(just (?:want to )?(?:chat|talk)|(?:want to|need to) vent|no advice|just listen)\b/i.test(text)) return { content: 'Of course. No advice or activities. What would you like to talk about?', actions: [], learned };
   const person = ctx.person();
   const a = ['scroll', 'tired', 'idea', 'good', 'yes'].includes(intent) || learned.length ? suggest(hobby && !ownIntent?.match(/scroll|tired|low|lonely|anxious/) ? { interest: HOBBY_TOPIC[hobby] } : {}) : null;
   switch (intent) {
@@ -312,9 +313,7 @@ function composeReply(text, ctx, history) {
     case 'lonely':
       return { content: `Feeling lonely is hard, and it is more common than it looks from the outside. One small step: reach out to one person, even briefly.${person ? ` You noted ${person.name} as someone to reconnect with — maybe today?` : ''} You could open with: ${pick(STARTERS)}`, actions: [{ label: 'People to reconnect', a: 'tab', v: 'life:people' }], learned };
     case 'anxious':
-      return said.has(ANXIOUS_FIRST)
-        ? { content: FOLLOW_UP.anxious, actions: [{ label: 'Breathe with me', a: 'pause' }], learned }
-        : { content: ANXIOUS_FIRST, actions: [{ label: 'Breathe with me', a: 'pause' }, { label: 'Write it out', a: 'journal' }], learned };
+      return { content: nextListeningReply('anxious', history), actions: [], learned };
     case 'tired':
       return { content: `${note}Rest is not something you have to earn. If you want something gentle that is not a screen${a ? `, “${a.title}” takes ${a.dur} minutes and asks very little.` : ', try ten minutes of stretching.'}`, actions: btn(a), learned };
     case 'low':
@@ -338,7 +337,6 @@ function composeReply(text, ctx, history) {
       return { content: said.size ? 'Hey again! What is on your mind?' : 'Hi! What do you need right now: an idea, someone to think out loud with, or a little calm?', actions: [], learned };
     default:
       if (learned.length && a) return { content: `${note}Here is one that fits: “${a.title}” (${a.dur} min). ${a.why}`, actions: btn(a), learned };
-      return { content: said.has(FOLLOW_UP.default) ? 'Tell me a bit more. What has today been like so far?' : FOLLOW_UP.default, actions: [], learned };
+      return { content: nextListeningReply('default', history), actions: [], learned };
   }
 }
-const ANXIOUS_FIRST = 'That sounds like a lot to carry. Let us slow things down for a second: name 5 things you can see, 4 you can hear, 3 you can touch. Then, what is the one thing actually in your control in the next hour?';

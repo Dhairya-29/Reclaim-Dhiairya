@@ -121,3 +121,16 @@ assert.ok(prompts.every(x=>!/(?:next step|could do|should|homework)/i.test(x.q+'
 lonely.entries.push({q:prompts[0].q,text:'I feel it most at night.'});
 assert.ok(followUps(lonely).every(x=>x.q!==prompts[0].q));
 console.log('mood goals and listening-only journal ok');
+
+// The companion must not carry forward anxiety indefinitely or recycle earlier questions.
+{
+  const chat = [];
+  for (const text of ['I am stressed about tomorrow', 'What happened at work was complicated', 'My manager left the meeting early', 'I feel anxious again', 'The situation just got worse', 'I feel anxious about the deadline', 'I just want to talk']) {
+    const r = localReply(text, companion(chat.slice()));
+    assert.ok(!chat.some(m => m.role === 'assistant' && m.content === r.content), 'reused prompt: ' + r.content);
+    assert.ok(!r.content.includes('What is the one thing on your mind that feels biggest right now?'));
+    chat.push({role:'user',content:text},{role:'assistant',content:r.content,actions:r.actions});
+  }
+  assert.ok(chat.at(-1).actions.length === 0, 'venting does not suggest tasks');
+}
+console.log('companion stays responsive across turns');

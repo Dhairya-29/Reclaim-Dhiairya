@@ -342,3 +342,19 @@ def test_journal_bounds_and_no_retention():
     client.post('/v1/journal/questions', json={'thoughts': ['I love my new cat']})
     client.post('/v1/journal/questions', json={'thoughts': ['Feeling calm']})
     assert 'new cat' not in fake.calls[-1][1][0]['content']
+
+
+
+def test_rules_companion_responds_to_current_turn_without_repeating_or_pitching():
+    body = {'message': 'I feel anxious about tomorrow', 'context': {'ideas': [CANDIDATE]}}
+    first = client.post('/v1/chat', json=body).json()
+    assert first['provider'] == 'rules' and first['activity_id'] is None
+    body['history'] = [{'role': 'user', 'content': body['message']}, {'role': 'assistant', 'content': first['reply']}]
+    second = client.post('/v1/chat', json=body).json()
+    assert second['reply'] != first['reply'] and second['activity_id'] is None
+
+
+def test_companion_provider_refusal_marked():
+    main.app.state.provider = Fake(error=providers.Refused())
+    r = client.post('/v1/chat', json={'message': 'hello'}).json()
+    assert r['refused'] and r['activity_id'] is None

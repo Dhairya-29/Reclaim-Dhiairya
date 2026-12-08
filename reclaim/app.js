@@ -344,9 +344,11 @@ V.companion = () => {
   const c = currentConvo(false);
   const msgs = c ? c.messages : [];
   const offline = !navigator.onLine;
+  const last = msgs.filter(m => m.role === 'assistant' && m.state === 'sent').at(-1);
+  const rules = last?.provider === 'rules' || last?.provider === 'on-device';
   return `<section class="page" style="padding-bottom:calc(env(safe-area-inset-bottom) + 170px)">
     <div class="page-head"><h1 class="serif">Companion</h1><span class="ai-badge">AI · not a person</span><button class="icon-btn" data-a="convoMenu" aria-label="Conversation options">${I.more}</button></div>
-    ${offline ? `<div class="banner">You are offline — replies are generated on this device.</div>` : ''}
+    ${offline ? `<div class="banner">Offline: limited on-device replies.</div>` : !S.prefs.apiUrl ? `<div class="banner">No AI server configured. <button data-a="open" data-v="settings">Open settings</button></div>` : rules ? `<div class="banner">The last reply used limited on-device rules, not an AI model. <button data-a="open" data-v="settings">Check connection</button></div>` : ''}
     <div class="chat" id="chat">
       <div class="msg assistant">Hi${S.prefs.name ? ' ' + esc(S.prefs.name) : ''}. I am Reclaim's AI companion — not a person, but I am here to listen, help you name what you need, and nudge you back toward real life. What is going on?</div>
       ${msgs.length ? '' : `<div class="chips" style="margin:4px 0">${['I keep doomscrolling', 'I feel lonely', 'I am stressed', 'Give me an idea', 'Help me reach out to someone'].map(t => `<button class="chip" data-a="quickSay" data-v="${esc(t)}">${t}</button>`).join('')}</div>`}
@@ -361,7 +363,7 @@ V.companion = () => {
 };
 function msgHTML(m) {
   if (m.state === 'error') return `<div class="msg assistant error">Could not reach the companion server.<div class="acts"><button data-a="retryChat" data-v="${m.id}">Retry</button><button data-a="offlineReply" data-v="${m.id}">Use on-device reply</button></div></div>`;
-  return `<div class="msg ${m.role}">${esc(m.content)}${m.actions?.length ? `<div class="acts">${m.actions.map(x => `<button data-a="${x.a === 'tab' ? 'jumpTab' : x.a}" data-v="${esc(x.v || '')}">${esc(x.label)}</button>`).join('')}</div>` : ''}${m.state === 'stopped' ? '<div class="small" style="opacity:.7;margin-top:4px">Stopped</div>' : ''}${m.remote ? `<div class="fb">${m.rating ? '<span class="small muted">Thanks for the feedback</span>' : `<button data-a="feedback" data-v="${m.id}:up" aria-label="Helpful">👍</button><button data-a="feedback" data-v="${m.id}:down" aria-label="Not helpful">👎</button>`}</div>` : ''}</div>`;
+  return `<div class="msg ${m.role}">${esc(m.content)}${m.actions?.length ? `<div class="acts">${m.actions.map(x => `<button data-a="${x.a === 'tab' ? 'jumpTab' : x.a}" data-v="${esc(x.v || '')}">${esc(x.label)}</button>`).join('')}</div>` : ''}${m.state === 'stopped' ? '<div class="small" style="opacity:.7;margin-top:4px">Stopped</div>' : ''}${m.provider === 'rules' || m.provider === 'on-device' ? '<div class="small muted" style="margin-top:4px">On-device reply</div>' : ''}${m.remote ? `<div class="fb">${m.rating ? '<span class="small muted">Thanks for the feedback</span>' : `<button data-a="feedback" data-v="${m.id}:up" aria-label="Helpful">👍</button><button data-a="feedback" data-v="${m.id}:down" aria-label="Not helpful">👎</button>`}</div>` : ''}</div>`;
 }
 
 const SEGS = [['journal', 'Journal'], ['memories', 'Memories'], ['people', 'People'], ['projects', 'Projects']];
@@ -709,15 +711,24 @@ async function reply(c, text) {
       const ideas = keepIdeas(generateIdeas({ mood: todayMood(), interests: S.prefs.interests, filters: withMemory(memoryFilters(notes)), avoid: recentTitles() }));
       const r = await apiFetch('/v1/chat', { mode: 'companion', conversation_id: c.id, message: text, history, context: { name: S.prefs.name, interests: S.prefs.interests, mood: todayMood() || null, notes: notes.map(x => x.text), ideas: ideas.map(({ id, title, dur, cat, setting, why }) => ({ id, title, dur, cat, setting, why })) } }, controller.signal);
       const act = r.activity_id && actById(r.activity_id);
-      m = { content: String(r.reply || ''), actions: act ? [{ label: `Try: ${act.title}`, a: 'activity', v: act.id }] : [], remote: true, learned: learnFrom(text) };
+      const earlier = c.messages.slice(0,-1);
+      const repeated = earlier.some(x => x.role === 'assistant' && x.content?.trim().toLowerCase() === String(r.reply || '').trim().toLowerCase());
+      // A server in rules mode is reachable but has no model; the device
+      // has the conversation history needed for a more useful fallback.
+      // Respect explicit safety responses instead of replacing them.
+      if (r.provider === 'rules' || (!r.reply?.trim()) || (repeated && !r.refused && r.provider !== 'safety' && !CRISIS.test(text) && !/^I can.t help with that one/i.test(r.reply))) {
+        m = { ...localReply(text, { ...companionCtx, history: earlier, notes: S.notes }), provider: 'on-device' };
+      } else {
+        m = { content: String(r.reply || ''), actions: act ? [{ label: 'Try: ' + act.title, a: 'activity', v: act.id }] : [], remote: r.provider !== 'safety', provider: r.provider, learned: learnFrom(text) };
+      }
     } else {
       await new Promise((res, rej) => {
         const t = setTimeout(res, 500 + Math.random() * 600);
         controller.signal.addEventListener('abort', () => { clearTimeout(t); rej(new DOMException('stopped', 'AbortError')); });
       });
-      m = localReply(text, { ...companionCtx, history: c.messages.slice(0, -1), notes: S.notes });
+      m = { ...localReply(text, { ...companionCtx, history: c.messages.slice(0, -1), notes: S.notes }), provider: 'on-device' };
     }
-    c.messages.push({ id: uid(), role: 'assistant', content: m.content, actions: m.actions, ts: Date.now(), state: 'sent', remote: !!m.remote });
+    c.messages.push({ id: uid(), role: 'assistant', content: m.content, actions: m.actions, ts: Date.now(), state: 'sent', remote: !!m.remote, provider: m.provider });
     S.notes = remember(S.notes, m.learned || []);
   } catch (err) {
     if (err.name === 'AbortError' && controller.signal.aborted) {
@@ -1278,7 +1289,12 @@ const A = {
   retryChat(id) { const c = currentConvo(); const i = c.messages.findIndex(m => m.id === id); const [m] = c.messages.splice(i, 1); save(); reply(c, m.retryText); },
   offlineReply(id) {
     const c = currentConvo(); const m = c.messages.find(x => x.id === id);
-    const r = localReply(m.retryText, companionCtx); Object.assign(m, { state: 'sent', content: r.content, actions: r.actions }); save(); refresh();
+    if (!m || m.state !== 'error') return;
+    const i = c.messages.indexOf(m);
+    const history = c.messages.slice(0, Math.max(0,i-1)).filter(x => x.state !== 'error');
+    const r = localReply(m.retryText, { ...companionCtx, history, notes: S.notes });
+    Object.assign(m, { state: 'sent', content: r.content, actions: r.actions, provider: 'on-device', remote: false });
+    S.notes = remember(S.notes, r.learned || []); save(); refresh();
   },
   convoMenu() {
     sheet(`<h2>Conversation</h2><p class="muted small">Conversations are stored only on this phone.</p>
@@ -1313,7 +1329,7 @@ const A = {
   async testApi() {
     S.prefs.apiUrl = $('#setApi').value.trim(); save();
     if (!S.prefs.apiUrl) return toast('No server set — on-device replies are used.');
-    try { await apiFetch('/v1/health'); toast('Connected.'); } catch { toast('Could not reach that server.'); }
+    try { const r = await apiFetch('/v1/health'); toast(r.provider === 'rules' ? 'Server reachable, but no AI model configured.' : 'Connected: ' + (r.model || r.provider || 'AI model')); } catch { toast('Could not reach that server.'); }
   },
   exportData() {
     const blob = new Blob([JSON.stringify(S, null, 2)], { type: 'application/json' });
