@@ -200,19 +200,20 @@ const recentTitles = () => S.history.filter(h => Date.now() - h.ts < 3 * 864e5).
 // What you've told the companion (e.g. "can't go out") applies unless a filter you picked says otherwise.
 const withMemory = filters => ({ ...memoryFilters(S.notes), ...Object.fromEntries(Object.entries(filters).filter(([, v]) => v && v !== 'any')) });
 // Fresh ideas: the AI server invents them when connected (8s budget), otherwise the on-device generator does.
-async function fetchIdeas({ mood, text = '', filters = {}, n = 3, avoid = [] }) {
+async function fetchIdeas({ mood, goal = null, text = '', filters = {}, n = 3, avoid = [] }) {
   const f = withMemory(filters);
   avoid = [...avoid, ...recentTitles()].slice(-40);
   if (S.prefs.apiUrl && navigator.onLine) {
     try {
-      const r = await apiFetch('/v1/activities/recommend', { mood, text, interests: S.prefs.interests, filters: f, avoid, notes: S.notes.map(x => x.text), n }, AbortSignal.timeout(8000));
+      const r = await apiFetch('/v1/activities/recommend', { mood, goal, text, interests: S.prefs.interests, filters: f, avoid, notes: S.notes.map(x => x.text), n }, AbortSignal.timeout(8000));
       if (r.safety_triggered) return { safety: true, message: r.message, ideas: [] };
-      const ideas = r.activities?.length ? r.activities : generateIdeas({ mood: r.mood, interests: S.prefs.interests, filters: f, n, avoid });
+      const valid = (r.activities || []).filter(a => !goal || GOAL_CATS[goal].includes(a.cat));
+      const ideas = valid.length ? valid : generateIdeas({ mood: r.mood, goal, interests: S.prefs.interests, filters: f, n, avoid });
       return { mood: r.mood, message: r.message, ideas: keepIdeas(ideas) };
     } catch {}
   }
   mood = mood || (text && detectMood(text)) || (text ? 'calm' : undefined);
-  return { mood, message: MOODS.find(m => m.id === mood)?.msg, ideas: keepIdeas(generateIdeas({ mood, interests: S.prefs.interests, filters: f, n, avoid })) };
+  return { mood, message: MOODS.find(m => m.id === mood)?.msg, ideas: keepIdeas(generateIdeas({ mood, goal, interests: S.prefs.interests, filters: f, n, avoid })) };
 }
 const costLabel = c => ['Free', 'Low cost', 'Some cost'][c];
 const energyLabel = e => ['', 'Low energy', 'Some energy', 'High energy'][e];
@@ -223,19 +224,23 @@ function whyFits(a) {
 }
 const todayMood = () => S.moods[dayKey()];
 const moodLabel = id => MOODS.find(m => m.id === id)?.label.toLowerCase() || id;
-function todayPicks() {
-  if (S.today.date !== dayKey()) S.today = { date: dayKey(), i: 0, ids: null };
-  const c = S.checkin;
-  const fromCheckin = c?.date === dayKey() ? c.ids.map(actById).filter(Boolean) : [];
-  if (fromCheckin.length) return fromCheckin;
-  let picks = (S.today.ids || []).map(actById).filter(Boolean);
-  if (!picks.length) {
-    picks = keepIdeas(generateIdeas({ mood: todayMood(), interests: S.prefs.interests, filters: withMemory({}), avoid: recentTitles() }));
-    S.today.ids = picks.map(a => a.id); save();
-  }
-  return picks;
+function todayState() {
+  if (S.today.date !== dayKey() || !('goal' in S.today)) S.today = { date: dayKey(), goal: null, time: 15, energy: 1, ids: [], done: false };
+  return S.today;
 }
-
+let todayRequest = 0;
+let todayLoading = false;
+async function selectGoal(goal) {
+  const t = todayState();
+  if (!GOAL_CATS[goal]) return;
+  const request = ++todayRequest;
+  t.goal = goal; t.ids = []; t.done = false; todayLoading = true;
+  save(); refresh();
+  const { ideas } = await fetchIdeas({ mood: todayMood(), goal, filters: { time: t.time, energy: t.energy, budget: 'free' }, n: 1 });
+  if (request !== todayRequest) return;
+  todayLoading = false; t.ids = ideas.map(a => a.id); save();
+  if (S.ui.tab === 'today' && !screens.length) refresh();
+}
 /* ---------------- Views ---------------- */
 const V = {};
 
@@ -255,8 +260,8 @@ V.today = () => {
   const h = new Date().getHours();
   const greet = h < 5 ? 'Still up' : h < 12 ? 'Good morning' : h < 17 ? 'Good afternoon' : 'Good evening';
   const mood = todayMood();
-  const picks = todayPicks();
-  const a = picks[S.today.i] || picks[0];
+  const t = todayState();
+  const a = (t.ids || []).map(actById).find(Boolean);
   const run = activeRun();
   const runAct = run && actById(run.activityId);
   const md = dayKey().slice(5);
@@ -264,18 +269,17 @@ V.today = () => {
   return `<section class="page rise">
     <div class="muted small">${new Date().toLocaleDateString(undefined, { weekday: 'long', month: 'long', day: 'numeric' })}</div>
     <h1 class="greet serif">${greet}${S.prefs.name ? `, ${esc(S.prefs.name)}` : ''}.</h1>
-    <div style="margin:18px 0 22px">
-      <div class="label" style="margin-top:0">How are you arriving? <span class="small">(optional)</span></div>
-      <div class="chips scroll" data-keep="mood">${MOODS.map(m => `<button class="chip" data-a="mood" data-v="${m.id}" aria-pressed="${mood === m.id}">${m.label}</button>`).join('')}</div>
-    </div>
-    ${runAct ? `<div class="card sage tap" data-a="activity" data-v="${runAct.id}"><div class="eyebrow">In progress</div><h3 class="serif" style="font-size:20px">${esc(runAct.title)}</h3><p class="muted small" style="margin:4px 0 0">Tap when you are done — or skip, no pressure.</p></div>` : ''}
-    <div class="card hero">
-      <div class="eyebrow">${mood ? `Picked for feeling ${esc(moodLabel(mood))}` : 'One idea for today'}</div>
-      <h2>${esc(a.title)}</h2>
-      <p class="muted" style="margin:8px 0 0">${esc(whyFits(a))}</p>
-      ${metaPills(a)}
-      <div class="row" style="margin-top:16px"><button class="btn primary" data-a="activity" data-v="${a.id}">Let's do it</button><button class="btn ghost" data-a="anotherIdea">${S.today.i < 2 ? 'Another idea' : 'Back to first'}</button></div>
-    </div>
+    <div class="need-intro"><h2 class="serif">What do you need right now?</h2><p class="muted small">One small thing, then back to your life.</p></div>
+    <div class="need-grid">${MOOD_GOALS.map(([id, icon, title]) => `<button class="need-option" data-a="goal" data-v="${id}" aria-pressed="${t.goal === id}"><span aria-hidden="true">${icon}</span><b>${esc(title)}</b></button>`).join('')}</div>
+    <details class="today-context" ${t.customize ? 'open' : ''}><summary>Make it fit your day <span class="muted small">(optional)</span></summary>
+      <div class="label">Time available</div><div class="chips">${[5,10,15,30].map(n=>`<button class="chip" data-a="todayTime" data-v="${n}" aria-pressed="${t.time===n}">${n} min</button>`).join('')}</div>
+      <div class="label">Energy</div><div class="chips">${[[1,'Low'],[2,'Some'],[3,'High']].map(([n,l])=>`<button class="chip" data-a="todayEnergy" data-v="${n}" aria-pressed="${t.energy===n}">${l}</button>`).join('')}</div>
+      <div class="label">How are you feeling?</div><div class="chips">${MOODS.map(m=>`<button class="chip" data-a="mood" data-v="${m.id}" aria-pressed="${mood===m.id}">${esc(m.label)}</button>`).join('')}</div>
+      <button class="btn ghost" data-a="describeMood">Describe how you feel</button>
+      ${mood && goalForMood(mood) ? `<p class="muted small">If you want, ${esc(MOOD_GOALS.find(([id])=>id===goalForMood(mood))[2].toLowerCase())} may help.</p>` : ''}
+    </details>
+    ${runAct ? `<div class="card sage tap" data-a="activity" data-v="${runAct.id}"><div class="eyebrow">In progress</div><h3>${esc(runAct.title)}</h3><p class="muted small">Tap when you are done, or skip. No pressure.</p></div>` : ''}
+    ${todayLoading ? '<div class="card" role="status">Finding one small activity…</div>' : t.done ? '<div class="card sage"><h2 class="serif">You reclaimed a little time.</h2><p>That is enough. Go enjoy the rest of your day.</p></div>' : a ? `<div class="card hero" aria-live="polite"><div class="eyebrow">One small step toward ${esc(t.goal==='win'?'a win':t.goal)}</div><h2>${esc(a.title)}</h2><p class="muted">${esc(a.desc)}</p><p class="muted small">${esc(whyFits(a))}</p>${metaPills(a)}<div class="row" style="margin-top:16px"><button class="btn primary" data-a="activity" data-v="${a.id}">Let's do it</button><button class="btn ghost" data-a="clearGoal">Not now</button></div></div>` : t.goal ? '<div class="card"><p>No idea fits those limits right now. Try changing the time or energy, or just take a break.</p></div>' : ''}
     <div class="card tap" data-a="quickLine">
       <div class="eyebrow">Small next step</div>
       <div class="row"><div style="flex:1"><b>Write one line about today</b><div class="muted small">It goes to your private Journal.</div></div><span class="icon-btn">${I.pencil}</span></div>
@@ -304,7 +308,8 @@ async function loadDiscover(fresh) {
   if (fresh || S.ui.disc?.key !== discKey()) S.ui.disc = { key: discKey(), rounds: [], page: 0 };
   const d = S.ui.disc;
   if (S.ui.tab === 'discover' && !screens.length) refresh();
-  const { ideas } = await fetchIdeas({ mood: todayMood(), filters: S.ui.filters, avoid: d.rounds.flat().map(id => actById(id)?.title).filter(Boolean) });
+  const goal = goalForMood(todayMood());
+  const { ideas } = await fetchIdeas({ mood: todayMood(), goal: S.ui.filters.interest === 'any' ? goal : null, filters: S.ui.filters, avoid: d.rounds.flat().map(id => actById(id)?.title).filter(Boolean) });
   d.rounds.push(ideas.map(a => a.id)); d.page = d.rounds.length - 1;
   discLoading = false; save();
   if (S.ui.tab === 'discover' && !screens.length) refresh();
@@ -339,9 +344,11 @@ V.companion = () => {
   const c = currentConvo(false);
   const msgs = c ? c.messages : [];
   const offline = !navigator.onLine;
+  const last = msgs.filter(m => m.role === 'assistant' && m.state === 'sent').at(-1);
+  const rules = last?.provider === 'rules' || last?.provider === 'on-device';
   return `<section class="page" style="padding-bottom:calc(env(safe-area-inset-bottom) + 170px)">
     <div class="page-head"><h1 class="serif">Companion</h1><span class="ai-badge">AI · not a person</span><button class="icon-btn" data-a="convoMenu" aria-label="Conversation options">${I.more}</button></div>
-    ${offline ? `<div class="banner">You are offline — replies are generated on this device.</div>` : ''}
+    ${offline ? `<div class="banner">Offline: limited on-device replies.</div>` : !S.prefs.apiUrl ? `<div class="banner">No AI server configured. <button data-a="open" data-v="settings">Open settings</button></div>` : rules ? `<div class="banner">The last reply used limited on-device rules, not an AI model. <button data-a="open" data-v="settings">Check connection</button></div>` : ''}
     <div class="chat" id="chat">
       <div class="msg assistant">Hi${S.prefs.name ? ' ' + esc(S.prefs.name) : ''}. I am Reclaim's AI companion — not a person, but I am here to listen, help you name what you need, and nudge you back toward real life. What is going on?</div>
       ${msgs.length ? '' : `<div class="chips" style="margin:4px 0">${['I keep doomscrolling', 'I feel lonely', 'I am stressed', 'Give me an idea', 'Help me reach out to someone'].map(t => `<button class="chip" data-a="quickSay" data-v="${esc(t)}">${t}</button>`).join('')}</div>`}
@@ -356,7 +363,7 @@ V.companion = () => {
 };
 function msgHTML(m) {
   if (m.state === 'error') return `<div class="msg assistant error">Could not reach the companion server.<div class="acts"><button data-a="retryChat" data-v="${m.id}">Retry</button><button data-a="offlineReply" data-v="${m.id}">Use on-device reply</button></div></div>`;
-  return `<div class="msg ${m.role}">${esc(m.content)}${m.actions?.length ? `<div class="acts">${m.actions.map(x => `<button data-a="${x.a === 'tab' ? 'jumpTab' : x.a}" data-v="${esc(x.v || '')}">${esc(x.label)}</button>`).join('')}</div>` : ''}${m.state === 'stopped' ? '<div class="small" style="opacity:.7;margin-top:4px">Stopped</div>' : ''}${m.remote ? `<div class="fb">${m.rating ? '<span class="small muted">Thanks for the feedback</span>' : `<button data-a="feedback" data-v="${m.id}:up" aria-label="Helpful">👍</button><button data-a="feedback" data-v="${m.id}:down" aria-label="Not helpful">👎</button>`}</div>` : ''}</div>`;
+  return `<div class="msg ${m.role}">${esc(m.content)}${m.actions?.length ? `<div class="acts">${m.actions.map(x => `<button data-a="${x.a === 'tab' ? 'jumpTab' : x.a}" data-v="${esc(x.v || '')}">${esc(x.label)}</button>`).join('')}</div>` : ''}${m.state === 'stopped' ? '<div class="small" style="opacity:.7;margin-top:4px">Stopped</div>' : ''}${m.provider === 'rules' || m.provider === 'on-device' ? '<div class="small muted" style="margin-top:4px">On-device reply</div>' : ''}${m.remote ? `<div class="fb">${m.rating ? '<span class="small muted">Thanks for the feedback</span>' : `<button data-a="feedback" data-v="${m.id}:up" aria-label="Helpful">👍</button><button data-a="feedback" data-v="${m.id}:down" aria-label="Not helpful">👎</button>`}</div>` : ''}</div>`;
 }
 
 const SEGS = [['journal', 'Journal'], ['memories', 'Memories'], ['people', 'People'], ['projects', 'Projects']];
@@ -430,7 +437,7 @@ V.stream = ({ id }) => {
   const body = st.entries.map(e => { const d = dayKey(e.ts); const chip = d !== lastDay ? `<span class="date-chip">${fmtDate(e.ts)}</span>` : ''; lastDay = d; return chip + entryHTML(e); }).join('');
   return `<section class="page stream-page">
     <div class="page-head"><button class="icon-btn" data-a="back" aria-label="Back">${I.back}</button><button class="title" data-a="renameStream" aria-label="Rename stream">${esc(st.title)}</button><button class="icon-btn" data-a="streamMenu" aria-label="Stream options">${I.more}</button></div>
-    ${st.entries.length ? `<div class="timeline">${body}</div>` : `<div class="empty"><div class="serif">What is on your mind?</div>Talk or type below — or pick a topic for guided questions.</div>
+    ${st.entries.length ? `<div class="timeline">${body}</div><div class="card reflect-prompt"><div class="eyebrow">If you want to talk more</div><p>Explore three optional questions, or keep writing in your own words.</p><button class="btn soft block" data-a="questions">Explore your feelings</button></div>` : `<div class="empty"><div class="serif">What is on your mind?</div>Talk or type below — or pick a topic for guided questions.</div>
       <div class="chips" style="justify-content:center">${JOURNAL_TOPICS.map(t => `<button class="chip" data-a="pickTopic" data-v="${t.id}">${t.icon} ${esc(t.name)}</button>`).join('')}</div>`}
   </section>
   <div class="composer" id="composer">
@@ -444,7 +451,7 @@ V.stream = ({ id }) => {
 
 const WEEKLY_Q = [
   { q: 'What was a moment this week you want to remember?', ctx: 'Big or tiny. Describe it like you are telling a friend.' },
-  { q: 'Who made your week better — and do they know?', ctx: 'Maybe this is your sign to tell them.' },
+  { q: 'Who made your week feel better?', ctx: 'What did that mean to you?' },
   { q: 'What do you want a little more of next week?', ctx: 'One thing. Keep it small and real.' }
 ];
 // Questions for the current questions screen: weekly, a journal topic, or follow-ups from the stream.
@@ -453,7 +460,7 @@ function questionList(p, st) {
   if (p.weekly) return fresh(WEEKLY_Q);
   const topic = JOURNAL_TOPICS.find(t => t.id === p.topic);
   if (topic) { const left = fresh(topic.qs.map(([q, ctx]) => ({ q, ctx }))); const s = (p.seed || 0) % Math.max(1, left.length); return [...left.slice(s), ...left.slice(0, s)].slice(0, 3); }
-  return followUps(st, p.seed || 0);
+  return p.aiQuestions || followUps(st, p.seed || 0);
 }
 V.questions = p => {
   const st = getStream(p.id);
@@ -462,7 +469,11 @@ V.questions = p => {
   const topic = JOURNAL_TOPICS.find(t => t.id === p.topic);
   return `<section class="page full">
     <div class="page-head"><button class="icon-btn" data-a="back" aria-label="Back">${I.back}</button><div class="title">${topic ? `${topic.icon} ${esc(topic.name)}` : 'Follow up questions'}</div>${p.weekly ? '<div style="width:48px"></div>' : `<button class="icon-btn" data-a="moreQuestions" aria-label="Different questions">${I.refresh}</button>`}</div>
-    <div class="rise">${qs.map((x, i) => `<article class="card qcard"><h3>${esc(x.q)}</h3><p>${esc(x.ctx)}</p><div class="row"><button data-a="answerVoice" data-v="${i}" aria-label="Answer by voice">${I.mic}</button><button data-a="answerText" data-v="${i}" aria-label="Answer by typing">Aa</button></div></article>`).join('') || `<div class="empty"><div class="serif">All answered.</div>Lovely work. Head back to your stream.</div>`}</div>
+    <p class="muted small">Choose anything you feel comfortable exploring. No advice, no tasks, no need to answer.</p>
+    ${p.loading ? '<div class="card" role="status">Thinking of thoughtful questions…</div>' : p.message ? `<div class="card sage" role="status"><p>${esc(p.message)}</p>${p.safety ? '<div class="stack"><a class="btn soft block" href="tel:112">Emergency help</a><a class="btn soft block" href="tel:14416">Tele MANAS</a></div>' : ''}</div>` : ''}
+    <div class="rise">${(!p.loading && !p.message ? qs : []).map((x, i) => `<article class="card qcard"><h3>${esc(x.q)}</h3><p>${esc(x.ctx)}</p><div class="row"><button data-a="answerVoice" data-v="${i}" aria-label="Answer by voice">${I.mic}</button><button data-a="answerText" data-v="${i}" aria-label="Answer by typing">Aa</button></div></article>`).join('') || (!p.loading && !p.message ? '<div class="empty"><div class="serif">You can stop here.</div>Keep writing if you feel like it.</div>' : '')}</div>
+    ${!p.weekly && !p.topic && !p.loading && !p.safety && S.prefs.apiUrl && navigator.onLine ? '<p class="muted small">AI suggestions send recent text from this stream to your configured AI service. Other journal streams stay private.</p><button class="btn soft block" data-a="aiJournalQuestions">Use AI for these questions</button>' : ''}
+    <button class="btn ghost block" data-a="back">Keep writing freely</button>
   </section>`;
 };
 
@@ -700,15 +711,24 @@ async function reply(c, text) {
       const ideas = keepIdeas(generateIdeas({ mood: todayMood(), interests: S.prefs.interests, filters: withMemory(memoryFilters(notes)), avoid: recentTitles() }));
       const r = await apiFetch('/v1/chat', { mode: 'companion', conversation_id: c.id, message: text, history, context: { name: S.prefs.name, interests: S.prefs.interests, mood: todayMood() || null, notes: notes.map(x => x.text), ideas: ideas.map(({ id, title, dur, cat, setting, why }) => ({ id, title, dur, cat, setting, why })) } }, controller.signal);
       const act = r.activity_id && actById(r.activity_id);
-      m = { content: String(r.reply || ''), actions: act ? [{ label: `Try: ${act.title}`, a: 'activity', v: act.id }] : [], remote: true, learned: learnFrom(text) };
+      const earlier = c.messages.slice(0,-1);
+      const repeated = earlier.some(x => x.role === 'assistant' && x.content?.trim().toLowerCase() === String(r.reply || '').trim().toLowerCase());
+      // A server in rules mode is reachable but has no model; the device
+      // has the conversation history needed for a more useful fallback.
+      // Respect explicit safety responses instead of replacing them.
+      if (r.provider === 'rules' || (!r.reply?.trim()) || (repeated && !r.refused && r.provider !== 'safety' && !CRISIS.test(text) && !/^I can.t help with that one/i.test(r.reply))) {
+        m = { ...localReply(text, { ...companionCtx, history: earlier, notes: S.notes }), provider: 'on-device' };
+      } else {
+        m = { content: String(r.reply || ''), actions: act ? [{ label: 'Try: ' + act.title, a: 'activity', v: act.id }] : [], remote: r.provider !== 'safety', provider: r.provider, learned: learnFrom(text) };
+      }
     } else {
       await new Promise((res, rej) => {
         const t = setTimeout(res, 500 + Math.random() * 600);
         controller.signal.addEventListener('abort', () => { clearTimeout(t); rej(new DOMException('stopped', 'AbortError')); });
       });
-      m = localReply(text, { ...companionCtx, history: c.messages.slice(0, -1), notes: S.notes });
+      m = { ...localReply(text, { ...companionCtx, history: c.messages.slice(0, -1), notes: S.notes }), provider: 'on-device' };
     }
-    c.messages.push({ id: uid(), role: 'assistant', content: m.content, actions: m.actions, ts: Date.now(), state: 'sent', remote: !!m.remote });
+    c.messages.push({ id: uid(), role: 'assistant', content: m.content, actions: m.actions, ts: Date.now(), state: 'sent', remote: !!m.remote, provider: m.provider });
     S.notes = remember(S.notes, m.learned || []);
   } catch (err) {
     if (err.name === 'AbortError' && controller.signal.aborted) {
@@ -772,9 +792,10 @@ function reflect(run, a) {
       s.querySelector('#ok').onclick = async () => {
         const note = s.querySelector('#rf').value.trim();
         run.state = 'completed'; run.done = Date.now(); run.reflection = note;
+        if ((todayState().ids || []).includes(a.id)) todayState().done = true;
         if (m.getAttribute('aria-checked') === 'true') S.memories.unshift({ id: uid(), title: a.title, note, date: dayKey(), tags: [INTERESTS.find(([k]) => k === a.cat)?.[1] || a.cat], activityId: a.id });
         save(); await popLayer(); refresh(); haptic(20);
-        toast('Saved to My Life. Well done.');
+        toast('Well done. You can close Reclaim and enjoy your day.');
       };
     }
   });
@@ -783,7 +804,7 @@ function reflect(run, a) {
 /* ---------------- Mood check-in (every time the app opens) ---------------- */
 async function moodSuggestions(mood, text) {
   if (text && CRISIS.test(text)) return { safety: true, message: localReply(text, companionCtx).content, ids: [] };
-  const r = await fetchIdeas({ mood, text });
+  const r = await fetchIdeas({ mood, goal: goalForMood(mood || detectMood(text)), text, n: 1 });
   if (r.safety) return { safety: true, message: r.message, ids: [] };
   mood = r.mood || mood || 'calm';
   return { mood, message: r.message || MOODS.find(m => m.id === mood).msg, ids: r.ideas.map(a => a.id) };
@@ -1018,10 +1039,21 @@ const A = {
   },
   finishOnboarding() {
     S.prefs.name = $('#obName').value.trim(); S.onboarded = true; save();
-    paint('fade'); setTimeout(checkIn, reduced ? 0 : 500);
+    paint('fade');
   },
-  mood(v) { S.moods[dayKey()] = todayMood() === v ? undefined : v; S.checkin = null; S.today.ids = null; S.today.i = 0; save(); refresh(); if (todayMood()) toast('Thanks — noted.'); },
-  anotherIdea() { S.today.i = (S.today.i + 1) % 3; save(); refresh(); },
+  mood(v) { S.moods[dayKey()] = todayMood() === v ? undefined : v; S.checkin = null; save(); const t = todayState(); t.customize = true; save(); t.goal ? selectGoal(t.goal) : refresh(); },
+  async describeMood() {
+    const text = await textSheet({ title: 'How are you feeling?', sub: 'This check-in stays on your device. You can skip it.', placeholder: 'Say what is on your mind…', ok: 'Continue' });
+    if (!text) return;
+    if (CRISIS.test(text)) { sheet('<h2>You matter</h2><p>You do not have to handle this alone. If you feel unsafe, consider reaching out for immediate support.</p><div class="stack"><a class="btn primary block" href="tel:112">Emergency help</a><a class="btn soft block" href="tel:14416">Tele MANAS</a><button class="btn ghost block" data-a="closeSheet">Close</button></div>'); return; }
+    const mood = detectMood(text), t = todayState(); t.customize = true;
+    if (mood) { S.moods[dayKey()] = mood; save(); refresh(); } else toast('Thanks for sharing. Choose whichever need feels right.');
+    if (t.goal) selectGoal(t.goal);
+  },
+  goal(v) { selectGoal(v); },
+  todayTime(v) { const t=todayState(); t.time=+v; t.customize=true; save(); t.goal ? selectGoal(t.goal) : refresh(); },
+  todayEnergy(v) { const t=todayState(); t.energy=+v; t.customize=true; save(); t.goal ? selectGoal(t.goal) : refresh(); },
+  clearGoal() { ++todayRequest; todayLoading=false; const t=todayState(); t.goal=null; t.ids=[]; save(); refresh(); },
   activity: v => openActivity(v),
   pause: () => mindfulPause(),
   quickLine: async () => {
@@ -1156,9 +1188,30 @@ const A = {
   },
   questions() {
     const st = curStream();
-    go('questions', { id: st.id, seed: 0 });
+    const latest = st.entries.filter(e => e.text?.trim()).at(-1)?.text || '';
+    const safety = CRISIS.test(latest);
+    go('questions', { id: st.id, seed: 0, safety, ...(safety ? {message: localReply(latest, companionCtx).content} : {}) });
   },
-  moreQuestions() { const p = screens.at(-1).params; p.seed = (p.seed || 0) + 3; refresh(); },
+  moreQuestions() { const p = screens.at(-1).params; if (p.loading || p.safety || p.message) return; if (p.aiUsed && !p.message) return A.aiJournalQuestions(); p.seed = (p.seed || 0) + 3; delete p.aiQuestions; delete p.message; refresh(); },
+  async aiJournalQuestions() {
+    const frame = screens.at(-1), p = frame.params, st = getStream(p.id);
+    if (!st || p.loading || p.safety) return;
+    const all = st.entries.filter(e => e.text?.trim());
+    const recent = all.slice(-12);
+    const memories = all.slice(-24,-12).map(e => e.text.slice(0,4000));
+    p.seen = [...new Set([...(p.seen || []), ...(p.aiQuestions || []).map(x => x.q)])].slice(-60);
+    const answered = [...all.filter(e => e.q).map(e => e.q), ...p.seen].slice(-60);
+    if (CRISIS.test(recent.at(-1)?.text || '')) { p.safety = true; p.message = localReply(recent.at(-1).text, companionCtx).content; refresh(); return; }
+    p.loading = true; p.aiUsed = true; refresh();
+    try {
+      const r = await apiFetch('/v1/journal/questions', { thoughts: recent.map(e => e.text.slice(0,4000)), memories, answered }, AbortSignal.timeout(8000));
+      if (screens.at(-1) !== frame) return;
+      p.safety = !!r.safety_triggered;
+      if (p.safety || !r.questions?.length) { p.aiQuestions = []; p.message = r.message || 'You can keep writing if you feel comfortable.'; }
+      else { delete p.message; p.aiQuestions = r.questions.slice(0,3).map(q => ({ q, ctx: 'Only if you feel like exploring this.' })); }
+    } catch { delete p.aiQuestions; p.seed = (p.seed || 0) + 3; toast('Using private on-device questions for now.'); }
+    finally { p.loading = false; if (screens.at(-1) === frame) refresh(); }
+  },
   async answerVoice(i) {
     const p = screens.at(-1).params, st = getStream(p.id);
     const q = questionList(p, st)[+i];
@@ -1236,7 +1289,12 @@ const A = {
   retryChat(id) { const c = currentConvo(); const i = c.messages.findIndex(m => m.id === id); const [m] = c.messages.splice(i, 1); save(); reply(c, m.retryText); },
   offlineReply(id) {
     const c = currentConvo(); const m = c.messages.find(x => x.id === id);
-    const r = localReply(m.retryText, companionCtx); Object.assign(m, { state: 'sent', content: r.content, actions: r.actions }); save(); refresh();
+    if (!m || m.state !== 'error') return;
+    const i = c.messages.indexOf(m);
+    const history = c.messages.slice(0, Math.max(0,i-1)).filter(x => x.state !== 'error');
+    const r = localReply(m.retryText, { ...companionCtx, history, notes: S.notes });
+    Object.assign(m, { state: 'sent', content: r.content, actions: r.actions, provider: 'on-device', remote: false });
+    S.notes = remember(S.notes, r.learned || []); save(); refresh();
   },
   convoMenu() {
     sheet(`<h2>Conversation</h2><p class="muted small">Conversations are stored only on this phone.</p>
@@ -1271,7 +1329,7 @@ const A = {
   async testApi() {
     S.prefs.apiUrl = $('#setApi').value.trim(); save();
     if (!S.prefs.apiUrl) return toast('No server set — on-device replies are used.');
-    try { await apiFetch('/v1/health'); toast('Connected.'); } catch { toast('Could not reach that server.'); }
+    try { const r = await apiFetch('/v1/health'); toast(r.provider === 'rules' ? 'Server reachable, but no AI model configured.' : 'Connected: ' + (r.model || r.provider || 'AI model')); } catch { toast('Could not reach that server.'); }
   },
   exportData() {
     const blob = new Blob([JSON.stringify(S, null, 2)], { type: 'application/json' });
@@ -1347,7 +1405,7 @@ let hiddenAt = 0;
 document.addEventListener('visibilitychange', () => {
   if (document.hidden) { hiddenAt = Date.now(); document.body.classList.add('leaving'); stopPlayer(); return; }
   document.body.classList.remove('leaving'); document.body.classList.remove('opening'); void document.body.offsetWidth; document.body.classList.add('opening');
-  if (S.onboarded && hiddenAt && Date.now() - hiddenAt > 30 * 60e3 && !layers.some(l => !l.tab)) checkIn();
+  if (S.onboarded && hiddenAt && Date.now() - hiddenAt > 30 * 60e3 && !layers.some(l => !l.tab)) refresh();
 });
 
 /* ---------------- Boot ---------------- */
@@ -1366,7 +1424,7 @@ setTimeout(() => {
   $('#splash').classList.add('gone');
   const goTo = new URLSearchParams(location.search).get('go');
   if (goTo && S.onboarded) { history.replaceState({ n: 0 }, '', location.pathname); goTo === 'pause' ? mindfulPause() : goTo === 'record' && A.quickRecord(); }
-  else if (S.onboarded) checkIn();
+
 }, reduced ? 0 : 750);
 }
 if ('serviceWorker' in navigator && location.protocol.startsWith('http')) navigator.serviceWorker.register('sw.js').catch(() => {});

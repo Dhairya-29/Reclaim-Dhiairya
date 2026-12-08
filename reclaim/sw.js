@@ -1,5 +1,5 @@
 // Offline-first: app files network-first with cache fallback, fonts cache-first.
-const CACHE = 'reclaim-v3';
+const CACHE = 'reclaim-v5';
 const SHELL = ['./', 'index.html', 'styles.css', 'app.js', 'data.js', 'ideas.json', 'manifest.webmanifest', 'icon-192.png', 'icon-512.png', 'icon-512-maskable.png'];
 
 self.addEventListener('install', e => {

@@ -24,6 +24,7 @@ from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
+from journal import JOURNAL_SYSTEM, fallback_questions, parse_questions
 from mood import MOODS, TOPICS, detect_mood
 from providers import NoModel, Provider, ProviderError, Refused, make_provider
 
@@ -71,7 +72,8 @@ Suggesting activities:
 - When an activity would genuinely help, you may suggest ONE from the candidates below, in your own words.
 - If you suggest one, end your reply with its tag on its own line, exactly like: [[activity:a12]]
 - Do not tag anything that is not in the candidate list. Most replies need no suggestion, and never suggest in two replies in a row.
-- Follow their lead: if they mention something (a game, a person, their day), be curious about that first. Short replies like "no" or "good" deserve a short, natural answer, not a new pitch."""
+- Follow their lead: if they mention something (a game, a person, their day), be curious about that first. Short replies like "no" or "good" deserve a short, natural answer, not a new pitch.
+- Answer their current message, not an earlier mood. Do not keep asking the same question; if they answered it, acknowledge the answer and explore a different angle. If they only want to vent, listen without recommending tasks."""
 
 DRAFT_SYSTEM = """You turn someone's journal thoughts (spoken or typed, sometimes answers to questions) into a first draft of the type they ask for.
 
@@ -88,11 +90,26 @@ IDEAS_SYSTEM = """You invent small, real-world things for someone to do right no
 - Safe, legal, kind and affordable. Nothing medical.
 - No screens: never ask them to open an app, document, video, website or their phone, except to call or message a real person.
 - Respect every constraint you are given (time, energy, budget, place, and what they have told you before). Never repeat an idea from the avoid list.
+- Treat their current mood as context, not the outcome to preserve. If they choose a goal, suggest an achievable activity toward that goal, without promising a mood change or forcing positivity. If no goal is given and the mood is lonely, gently prioritize human connection when their constraints permit; when anxious or exhausted favor low-pressure, low-energy activities. Offer an enjoyable or meaningful alternative rather than simply matching an unpleasant feeling.
+- “why” explains how the activity might help with the chosen goal in a warm, non-judgmental way, without making therapeutic claims.
 - "message": if they said how they feel, one or two warm sentences that gently reflect it (no certainty, no diagnosis) and say the ideas might fit. Otherwise an empty string.
 
 Reply with JSON only, no other text:
 {"message": "...", "ideas": [{"title": "...", "topic": "...", "minutes": 15, "cost": 0, "energy": 1, "setting": "indoor", "description": "...", "why": "...", "steps": ["...", "..."]}]}
 topic is one of: """ + ', '.join(TOPICS) + """. cost: 0 free, 1 low, 2 some. energy: 1 low, 2 some, 3 high. setting: indoor, outdoor or either. 2 to 4 short steps."""
+
+GOAL_CATEGORIES = {
+    'peace': frozenset({'mindful', 'selfcare', 'outdoors', 'music', 'creative'}),
+    'fun': frozenset({'play', 'music', 'creative', 'outdoors', 'explore', 'cooking', 'active', 'social'}),
+    'win': frozenset({'home', 'learning', 'creative', 'cooking', 'selfcare', 'active'}),
+    'connection': frozenset({'social', 'community'}),
+}
+GOAL_DESCRIPTIONS = {
+    'peace': 'a moment of peace: help them settle or feel a little less overwhelmed',
+    'fun': 'something fun: offer a little real-world enjoyment, novelty or play',
+    'win': 'a small productive win: give them a manageable sense of progress, not a big obligation',
+    'connection': 'human connection: make a small, low-pressure step toward another real person possible',
+}
 
 def fits(idea: dict, f: 'Filters') -> bool:
     return ((not f.time or idea['dur'] <= f.time) and (not f.energy or idea['energy'] <= f.energy)
@@ -101,7 +118,7 @@ def fits(idea: dict, f: 'Filters') -> bool:
             and (f.interest == 'any' or idea['cat'] == f.interest))
 
 
-def parse_ideas(text: str, f: 'Filters', avoid: set[str], n: int) -> tuple[str, list[dict]]:
+def parse_ideas(text: str, f: 'Filters', avoid: set[str], n: int, goal: str | None = None) -> tuple[str, list[dict]]:
     """Model JSON -> (message, ideas in the app's shape). Anything malformed, off-filter or repeated is dropped."""
     try:
         data = json.loads(re.search(r'\{.*\}', text, re.S).group(0))
@@ -118,7 +135,8 @@ def parse_ideas(text: str, f: 'Filters', avoid: set[str], n: int) -> tuple[str, 
         except (KeyError, TypeError, ValueError, AttributeError):
             continue
         blob = ' '.join([idea['title'], idea['desc'], idea['why'], *idea['steps']])
-        if (not idea['title'] or idea['cat'] not in TOPICS or idea['title'].lower() in avoid or not fits(idea, f)
+        if (not idea['title'] or idea['cat'] not in TOPICS or (goal in GOAL_CATEGORIES and idea['cat'] not in GOAL_CATEGORIES[goal])
+                or idea['title'].lower() in avoid or not fits(idea, f)
                 or UNSAFE_REPLY.search(blob) or CRISIS.search(blob) or (SCREEN.search(blob) and idea['cat'] not in ('social', 'community'))):
             continue
         idea['steps'] = idea['steps'] or [idea['desc'] or idea['title']]
@@ -137,6 +155,7 @@ def ideas_request(found: dict, body: 'CheckInIn') -> str:
     lines = [f'Give {body.n} ideas.',
              f"How they said they feel: {body.text}" if body.text else '',
              f"Their mood (best guess): {found['mood']}{' (uncertain)' if found['uncertain'] else ''}" if body.text or body.mood else '',
+             f"Chosen goal: {GOAL_DESCRIPTIONS[body.goal]}. Use only these topics: {', '.join(sorted(GOAL_CATEGORIES[body.goal]))}. The goal is the desired outcome; the current mood is context. Respect their limits and avoid promising a mood change." if body.goal else '',
              'They enjoy: ' + ', '.join(TOPICS.get(i, i) for i in body.interests) if body.interests else '',
              'Constraints: ' + ', '.join(w for w in want if w) if any(want) else '',
              'What they told you in earlier chats: ' + '; '.join(body.notes) if body.notes else '',
@@ -223,6 +242,7 @@ class ChatOut(BaseModel):
     reply: str
     activity_id: Optional[str] = None
     provider: str
+    refused: bool = False
 
 
 class Filters(BaseModel):
@@ -236,11 +256,29 @@ class Filters(BaseModel):
 class CheckInIn(BaseModel):
     text: str = Field('', max_length=2000)
     mood: Optional[str] = Field(None, max_length=20)
+    goal: Optional[Literal['peace', 'fun', 'win', 'connection']] = None
     interests: list[str] = Field(default_factory=list, max_length=20)
     filters: Filters = Field(default_factory=Filters)
     avoid: list[Note] = Field(default_factory=list, max_length=60)  # idea titles shown or done recently
     notes: list[Note] = Field(default_factory=list, max_length=20)
     n: int = Field(3, ge=1, le=6)
+
+
+JournalText = Annotated[str, Field(min_length=1, max_length=4000)]
+JournalQuestion = Annotated[str, Field(min_length=1, max_length=180)]
+
+
+class JournalQuestionsIn(BaseModel):
+    thoughts: list[JournalText] = Field(default_factory=list, max_length=12)
+    memories: list[JournalText] = Field(default_factory=list, max_length=12)
+    answered: list[JournalQuestion] = Field(default_factory=list, max_length=60)
+
+
+class JournalQuestionsOut(BaseModel):
+    questions: list[str] = Field(default_factory=list, max_length=3)
+    safety_triggered: bool = False
+    message: str = ''
+    provider: str
 
 
 class FeedbackIn(BaseModel):
@@ -292,11 +330,19 @@ async def chat(body: ChatIn):
     try:
         text = await provider.complete(COMPANION_SYSTEM + '\n\n' + companion_context(body.context), messages, max_tokens=1024, effort='low')
     except NoModel:
-        msg = MOODS[(await detect_mood(body.message))['mood']]['msg'].rstrip(':')
-        pick = body.context.ideas[0] if body.context.ideas else None
-        return ChatOut(reply=f'{msg}. Maybe: {pick.title}. {pick.why}' if pick else f'{msg}.', activity_id=pick.id if pick else None, provider=provider.name)
+        # A reachable server is not the same as a connected AI model.
+        # Older clients receive a candid, history-aware response rather than a fixed mood pitch.
+        wants_idea = re.search(r'\b(doomscroll\w*|scroll\w*|bored|give me an idea|suggest\w*|recommend\w*|something to do)\b', body.message, re.I)
+        pick = body.context.ideas[0] if wants_idea and body.context.ideas else None
+        if pick:
+            return ChatOut(reply=f'One option is {pick.title}. {pick.why}', activity_id=pick.id, provider='rules')
+        found = await detect_mood(body.message)
+        seen = [t.content.removeprefix('Limited reply, since no AI model is configured. ') for t in body.history if t.role == 'assistant']
+        questions = fallback_questions(found['mood'] if not found['uncertain'] else None, seen, blocked=(CRISIS, UNSAFE_REPLY))
+        fallback = questions[0] if questions else 'You can keep talking if you want.'
+        return ChatOut(reply=f'Limited reply, since no AI model is configured. {fallback}', provider='rules')
     except Refused:
-        return ChatOut(reply="I can't help with that one, but I'm happy to talk about how you're doing or find something good to do.", provider=provider.name)
+        return ChatOut(reply="I can't help with that one, but I'm happy to talk about how you're doing or find something good to do.", provider=provider.name, refused=True)
     except ProviderError as e:
         if e.busy:
             raise HTTPException(503, 'The companion is busy. Try again in a moment.')
@@ -322,10 +368,55 @@ async def check_in(body: CheckInIn):
     message, ideas = '', []
     try:
         reply = await app.state.provider.complete(IDEAS_SYSTEM, [{'role': 'user', 'content': ideas_request(found, body)}], max_tokens=1800, effort='low')
-        message, ideas = parse_ideas(reply, body.filters, {a.lower() for a in body.avoid}, body.n)
+        message, ideas = parse_ideas(reply, body.filters, {a.lower() for a in body.avoid}, body.n, body.goal)
     except (NoModel, Refused, ProviderError):
         pass
     return {**found, 'message': message or MOODS[found['mood']]['msg'], 'activities': ideas, 'safety_triggered': False}
+
+
+@app.post('/v1/journal/questions', response_model=JournalQuestionsOut, dependencies=[Depends(rate_limit)])
+async def journal_questions(body: JournalQuestionsIn):
+    """Return three optional reflective questions, not activity recommendations.
+
+    Journal text is not persisted. A client should send only recent thoughts and
+    relevant memories from the current stream, in chronological order, and
+    include previously offered/answered questions so they are not repeated.
+    """
+    thoughts = [t.strip() for t in body.thoughts if t.strip()]
+    # Old memories can contain sensitive crisis references unrelated to today's
+    # writing. Do not use those snippets as material for model questions.
+    memories = [m.strip() for m in body.memories if m.strip() and not CRISIS.search(m)]
+    seen = [q.strip() for q in body.answered if q.strip()]
+    # Do not send crisis-related journal text to a provider or ask exploratory questions about it.
+    if any(CRISIS.search(t) for t in thoughts):
+        return JournalQuestionsOut(provider='safety', safety_triggered=True, message=safety_reply())
+    if not thoughts:
+        return JournalQuestionsOut(provider='rules', questions=fallback_questions(None, seen))
+    # Give recent emotions priority; never surface these classifications as diagnoses or labels.
+    found = await detect_mood(thoughts[-1])
+    if found['uncertain'] and len(thoughts) > 1:
+        found = await detect_mood('\n'.join(thoughts[-3:])[-4000:])
+    mood = found['mood'] if not found['uncertain'] else None
+    blocked = (CRISIS, UNSAFE_REPLY)
+    provider: Provider = app.state.provider
+    try:
+        context = json.dumps({'recent_thoughts_oldest_to_newest': thoughts,
+                              'relevant_journal_memories': memories,
+                              'previously_offered_or_answered_questions': seen,
+                              'tentative_emotion_hint': mood}, ensure_ascii=False)
+        output = await provider.complete(JOURNAL_SYSTEM, [{'role': 'user', 'content': context}], max_tokens=600, effort='low')
+        # Respect an intentional empty response rather than forcing questions.
+        if re.fullmatch(r'\s*(?:```(?:json)?\s*)?\{\s*"questions"\s*:\s*\[\s*\]\s*\}(?:\s*```)?\s*', output, re.I):
+            return JournalQuestionsOut(provider=provider.name, message='You can keep writing freely without a question.')
+        questions = parse_questions(output, seen, blocked)
+        # Up to three choices: an intentionally shorter useful set is fine.
+        return JournalQuestionsOut(provider=provider.name if questions else 'rules',
+                                   questions=questions or fallback_questions(mood, seen, blocked=blocked))
+    except Refused:
+        # Respect the refusal; don't try another model, or press the writer for details.
+        return JournalQuestionsOut(provider=provider.name, message='You can keep writing freely without a question.')
+    except (NoModel, ProviderError):
+        return JournalQuestionsOut(provider='rules', questions=fallback_questions(mood, seen, blocked=blocked))
 
 
 @app.post('/v1/chat/feedback', dependencies=[Depends(rate_limit)])

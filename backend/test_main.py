@@ -34,6 +34,7 @@ class Fake:
 @pytest.fixture(autouse=True)
 def rules_provider():
     main.app.state.provider = providers.RuleProvider()
+    main._hits.clear()
 
 
 def test_health():
@@ -230,3 +231,130 @@ def test_long_notes_are_rejected():
 def test_screen_ok_only_for_contacting_people():
     call = {**IDEA, 'title': 'Call your cousin', 'topic': 'social', 'steps': ['Open WhatsApp app', 'Call them']}
     assert [i['title'] for i in main.parse_ideas(model_json(call), main.Filters(), set(), 3)[1]] == ['Call your cousin']
+
+
+# ---- goal-based mood coaching
+def test_explicit_goal_steers_recommendations_and_validation():
+    call = {**IDEA, 'title': 'Call your cousin', 'topic': 'social', 'steps': ['Call them', 'Catch up']}
+    fake = Fake(model_json(IDEA, call))
+    main.app.state.provider = fake
+    r = client.post('/v1/activities/recommend', json={'text': 'I feel lonely', 'goal': 'connection', 'n': 1}).json()
+    assert r['mood'] == 'lonely' and [a['cat'] for a in r['activities']] == ['social']
+    system, messages = fake.calls[0]
+    assert 'current mood as context' in system and 'when their constraints permit' in system
+    assert 'Chosen goal: human connection' in messages[0]['content']
+    assert 'Use only these topics: community, social' in messages[0]['content']
+
+
+@pytest.mark.parametrize(('goal', 'topic'), [('peace', 'mindful'), ('fun', 'play'), ('win', 'home'), ('connection', 'community')])
+def test_goal_filters_supported(goal, topic):
+    _, ideas = main.parse_ideas(model_json({**IDEA, 'topic': topic}), main.Filters(), set(), 1, goal)
+    assert len(ideas) == 1
+    assert client.post('/v1/activities/recommend', json={'goal': 'other'}).status_code == 422
+
+
+def test_goal_still_respects_time_and_energy():
+    call = {**IDEA, 'topic': 'social', 'minutes': 40, 'energy': 2}
+    assert main.parse_ideas(model_json(call), main.Filters(time=10, energy=1), set(), 1, 'connection')[1] == []
+
+
+# ---- reflective journal follow-ups
+def question_json(*questions):
+    import json
+    return json.dumps({'questions': list(questions)})
+
+
+def test_journal_without_provider_returns_optional_mood_aware_questions():
+    r = client.post('/v1/journal/questions', json={'thoughts': ['Feeling so lonely tonight']}).json()
+    assert r['provider'] == 'rules' and not r['safety_triggered']
+    assert len(r['questions']) == 3 and len(set(r['questions'])) == 3
+    assert all(q.endswith('?') for q in r['questions'])
+    assert 'connection' in r['questions'][0]
+    next_r = client.post('/v1/journal/questions', json={'thoughts': ['Feeling so lonely tonight'],
+                                                       'answered': r['questions']}).json()
+    assert len(next_r['questions']) == 3 and not set(next_r['questions']) & set(r['questions'])
+
+
+def test_journal_prompt_uses_relevant_memory_and_latest_thought():
+    import json
+    questions = ['What about the move has felt most difficult?', 'What have you been missing about your brother?',
+                 'What feeling comes up when you remember your brother?']
+    main.app.state.provider = fake = Fake(question_json(*questions))
+    r = client.post('/v1/journal/questions', json={'thoughts': ['I was exhausted yesterday', 'I feel lonely tonight'],
+        'memories': ['My brother moved to another town'], 'answered': ['What has changed recently?']}).json()
+    assert r['questions'] == questions and r['provider'] == 'fake'
+    system, messages = fake.calls[0]
+    context = json.loads(messages[0]['content'])
+    assert context['tentative_emotion_hint'] == 'lonely'
+    assert context['recent_thoughts_oldest_to_newest'][-1] == 'I feel lonely tonight'
+    assert context['relevant_journal_memories'] == ['My brother moved to another town']
+    assert context['previously_offered_or_answered_questions'] == ['What has changed recently?']
+    assert 'Never assign tasks or activities' in system and 'not a therapist' in system
+
+
+def test_journal_rejects_tasks_diagnoses_and_already_answered():
+    safe_q = 'What has been on your mind lately?'
+    main.app.state.provider = Fake(question_json(
+        'Could you go for a walk?', 'Would a short walk help you feel better?', 'Are you depressed?',
+        'WHAT FEELS MOST DIFFICULT RIGHT NOW?', 'What feels most difficult right now?', safe_q))
+    r = client.post('/v1/journal/questions', json={'thoughts': ['I feel low'],
+                    'answered': ['What feels most difficult right now?']}).json()
+    assert r['questions'] == [safe_q]
+
+
+def test_journal_bad_model_json_falls_back_safely():
+    main.app.state.provider = Fake('not json')
+    r = client.post('/v1/journal/questions', json={'thoughts': ['I feel anxious']}).json()
+    assert r['provider'] == 'rules' and len(r['questions']) == 3
+    assert 'uncertainty' in r['questions'][0]
+
+
+def test_journal_crisis_skips_model():
+    main.app.state.provider = fake = Fake(question_json('What should I do?'))
+    r = client.post('/v1/journal/questions', json={'thoughts': ["I don't want to live anymore"]}).json()
+    assert r['provider'] == 'safety' and r['safety_triggered']
+    assert '14416' in r['message'] and r['questions'] == [] and fake.calls == []
+
+
+def test_journal_explicit_refusal_never_asks_another_model_or_fallback_questions():
+    main.app.state.provider = fake = Fake(error=providers.Refused())
+    r = client.post('/v1/journal/questions', json={'thoughts': ['I am upset']}).json()
+    assert r['provider'] == 'fake' and not r['questions'] and len(fake.calls) == 1
+    assert 'freely' in r['message']
+
+
+def test_journal_intentional_empty_model_output_is_respected():
+    main.app.state.provider = fake = Fake(question_json())
+    r = client.post('/v1/journal/questions', json={'thoughts': ['I am upset']}).json()
+    assert r['provider'] == 'fake' and not r['questions'] and len(fake.calls) == 1
+
+
+def test_journal_provider_unavailable_returns_rules():
+    main.app.state.provider = Fake(error=providers.ProviderError('RateLimitError', busy=True))
+    r = client.post('/v1/journal/questions', json={'thoughts': ['I am upset']}).json()
+    assert r['provider'] == 'rules' and len(r['questions']) == 3
+
+
+def test_journal_bounds_and_no_retention():
+    assert client.post('/v1/journal/questions', json={'thoughts': ['a' * 4001]}).status_code == 422
+    assert client.post('/v1/journal/questions', json={'thoughts': ['a'] * 13}).status_code == 422
+    main.app.state.provider = fake = Fake(question_json('What feels meaningful right now?'))
+    client.post('/v1/journal/questions', json={'thoughts': ['I love my new cat']})
+    client.post('/v1/journal/questions', json={'thoughts': ['Feeling calm']})
+    assert 'new cat' not in fake.calls[-1][1][0]['content']
+
+
+
+def test_rules_companion_responds_to_current_turn_without_repeating_or_pitching():
+    body = {'message': 'I feel anxious about tomorrow', 'context': {'ideas': [CANDIDATE]}}
+    first = client.post('/v1/chat', json=body).json()
+    assert first['provider'] == 'rules' and first['activity_id'] is None
+    body['history'] = [{'role': 'user', 'content': body['message']}, {'role': 'assistant', 'content': first['reply']}]
+    second = client.post('/v1/chat', json=body).json()
+    assert second['reply'] != first['reply'] and second['activity_id'] is None
+
+
+def test_companion_provider_refusal_marked():
+    main.app.state.provider = Fake(error=providers.Refused())
+    r = client.post('/v1/chat', json={'message': 'hello'}).json()
+    assert r['refused'] and r['activity_id'] is None
