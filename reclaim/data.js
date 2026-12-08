@@ -8,10 +8,16 @@ let IDEA_PARTS = { pools: {}, actions: [] };
 
 // ---- Random ideas: an action template + random fillers ({place}, {person}, {ingredient}...), never a fixed list.
 // filters: { time, energy, budget, setting, interest } like Discover's; avoid: titles not to repeat.
-function generateIdeas({ mood, interests = [], filters = {}, n = 3, avoid = [] } = {}) {
+const MOOD_GOALS = [
+  ['peace', '🌿', 'A moment of peace'], ['fun', '☀️', 'Something fun to do'],
+  ['win', '✨', 'A small productive win'], ['connection', '🤝', 'A real human connection']
+];
+const GOAL_CATS = { peace: ['mindful','selfcare','outdoors','music','creative'], fun: ['play','music','creative','outdoors','explore','cooking','active','social'], win: ['home','learning','creative','cooking','selfcare','active'], connection: ['social','community'] };
+const goalForMood = mood => ({ lonely: 'connection', anxious: 'peace', tired: 'peace', low: 'peace', restless: 'fun' })[mood];
+function generateIdeas({ mood, goal, interests = [], filters = {}, n = 3, avoid = [] } = {}) {
   const m = MOODS.find(x => x.id === mood) || { cats: {}, energy: {} };
   const f = { time: 0, energy: 0, budget: 'any', setting: 'any', interest: 'any', ...filters };
-  const pool = IDEA_PARTS.actions.filter(t => (!f.time || t.dur[0] <= f.time) && (!f.energy || t.e <= f.energy) &&
+  const pool = IDEA_PARTS.actions.filter(t => (!goal || GOAL_CATS[goal]?.includes(t.cat)) && (!f.time || t.dur[0] <= f.time) && (!f.energy || t.e <= f.energy) &&
     (f.budget === 'any' || t.c <= (f.budget === 'free' ? 0 : 1)) &&
     (f.setting === 'any' || t.set === f.setting || t.set === 'either') && (f.interest === 'any' || t.cat === f.interest));
   const weight = t => Math.max(0.2, 1 + (interests.includes(t.cat) ? 2 : 0) + (m.cats[t.cat] || 0) + (m.energy[t.e] || 0));
@@ -68,15 +74,15 @@ const RECORD_PROMPTS = [
 
 // Journal topic starters: pick one on a new stream to get guided questions.
 const JOURNAL_TOPICS = [
-  { id: 'gratitude', name: 'Gratitude', icon: '🌿', qs: [['What are three small things that went right today?', 'Tiny counts — a good cup of chai, a kind message.'], ['Who are you grateful for, and have you told them?', 'Gratitude grows when shared.'], ['What is something you take for granted that you would miss?', 'Imagine a week without it.'], ['What challenge are you secretly grateful for?', 'Hard things often teach the most.'], ['What made you smile recently?', 'Describe it in detail.']] },
-  { id: 'relationships', name: 'Relationships', icon: '🤝', qs: [['Who do you feel most yourself around?', 'What is it about them?'], ['Which relationship needs a little more attention?', 'What is one small thing you could do?'], ['When did someone last really listen to you?', 'How did it feel?'], ['Is there a conversation you have been putting off?', 'What would you say if it went well?'], ['Who would you like to know better?', 'What would you ask them?']] },
+  { id: 'gratitude', name: 'Gratitude', icon: '🌿', qs: [['What are three small things that went right today?', 'Tiny counts — a good cup of chai, a kind message.'], ['Who are you grateful for, and what makes them meaningful to you?', 'What feelings come up when you think of them?'], ['What is something you take for granted that you would miss?', 'Imagine a week without it.'], ['What challenge are you secretly grateful for?', 'Hard things often teach the most.'], ['What made you smile recently?', 'Describe it in detail.']] },
+  { id: 'relationships', name: 'Relationships', icon: '🤝', qs: [['Who do you feel most yourself around?', 'What is it about them?'], ['Which relationship needs a little more attention?', 'What feelings come up around this relationship?'], ['When did someone last really listen to you?', 'How did it feel?'], ['Is there a conversation you have been putting off?', 'What would you say if it went well?'], ['Who would you like to know better?', 'What would you ask them?']] },
   { id: 'purpose', name: 'Work & purpose', icon: '🧭', qs: [['What part of your work gives you energy?', 'And which part drains it?'], ['What would you do if money did not matter?', 'Be honest, not sensible.'], ['What are you learning right now?', 'At work or anywhere.'], ['What does a good day at work look like?', 'Describe it hour by hour.'], ['What would you like to be known for?', 'In five years, what do people say about you?']] },
-  { id: 'health', name: 'Body & health', icon: '💚', qs: [['How is your body feeling right now?', 'Scan from head to toe.'], ['How have you been sleeping?', 'What helps, what gets in the way?'], ['What kind of movement do you actually enjoy?', 'Not what you think you should do.'], ['What is one habit you would like to change?', 'Why now?'], ['When do you feel most energetic?', 'What were you doing?']] },
-  { id: 'phone', name: 'Screen time', icon: '📱', qs: [['When do you reach for your phone without thinking?', 'Times, places, feelings.'], ['How do you feel after a long scroll?', 'Honestly, in one word, then explain.'], ['What would you do with an extra hour a day?', 'Be specific.'], ['Which apps add to your life, and which take from it?', 'Sort them into two lists.'], ['What did you enjoy doing before smartphones?', 'Could you do it again this week?']] },
-  { id: 'dreams', name: 'Dreams & goals', icon: '✨', qs: [['What do you want your life to look like in a year?', 'Describe an ordinary Tuesday.'], ['What is a dream you have quietly given up on?', 'Is it really gone?'], ['What is one thing you would try if you could not fail?', 'And what is the first tiny step?'], ['Who inspires you right now?', 'What about them?'], ['What would make this year feel worth it?', 'One thing is enough.']] },
+  { id: 'health', name: 'Body & health', icon: '💚', qs: [['How is your body feeling right now?', 'Scan from head to toe.'], ['How have you been sleeping?', 'How has that felt for you?'], ['What kind of movement do you actually enjoy?', 'Not what you think you should do.'], ['How do you feel about your current habits?', 'Why now?'], ['When do you feel most energetic?', 'What were you doing?']] },
+  { id: 'phone', name: 'Screen time', icon: '📱', qs: [['When do you reach for your phone without thinking?', 'Times, places, feelings.'], ['How do you feel after a long scroll?', 'Honestly, in one word, then explain.'], ['What would you do with an extra hour a day?', 'Be specific.'], ['Which apps add to your life, and which take from it?', 'Sort them into two lists.'], ['What did you enjoy doing before smartphones?', 'What do you remember feeling back then?']] },
+  { id: 'dreams', name: 'Dreams & goals', icon: '✨', qs: [['What do you want your life to look like in a year?', 'Describe an ordinary Tuesday.'], ['What is a dream you have quietly given up on?', 'Is it really gone?'], ['What is one thing you would try if you could not fail?', 'What does that possibility mean to you?'], ['Who inspires you right now?', 'What about them?'], ['What would make this year feel worth it?', 'One thing is enough.']] },
   { id: 'memories', name: 'Memories', icon: '📷', qs: [['What is your favourite childhood memory?', 'Where were you? Who was there?'], ['What is a place that feels like home?', 'Describe the smell, the sounds.'], ['What is the best trip you have ever taken?', 'What made it special?'], ['Who taught you something important when you were young?', 'What was it?'], ['What is a memory that always makes you laugh?', 'Tell it like a story.']] },
-  { id: 'feelings', name: 'Feelings', icon: '🌊', qs: [['What emotion has been visiting you most lately?', 'Where do you feel it in your body?'], ['What is weighing on you right now?', 'Put it down here for a moment.'], ['What would help you feel a little lighter?', 'Something small and doable.'], ['When did you last cry or laugh really hard?', 'What brought it on?'], ['What do you need more of right now?', 'Rest, company, space, fun?']] },
-  { id: 'creativity', name: 'Creativity', icon: '🎨', qs: [['What did you love making as a kid?', 'Drawing, building, writing, cooking?'], ['What idea keeps coming back to you?', 'Maybe it wants to be made.'], ['What would you create if no one would ever see it?', 'Freedom changes everything.'], ['Who is a creator you admire?', 'What do they do differently?'], ['What is a small creative project you could finish this week?', 'Keep it tiny.']] },
+  { id: 'feelings', name: 'Feelings', icon: '🌊', qs: [['What emotion has been visiting you most lately?', 'Where do you feel it in your body?'], ['What is weighing on you right now?', 'Put it down here for a moment.'], ['What feels especially heavy right now?', 'There is no need to find a solution.'], ['When did you last cry or laugh really hard?', 'What brought it on?'], ['What do you need more of right now?', 'Rest, company, space, fun?']] },
+  { id: 'creativity', name: 'Creativity', icon: '🎨', qs: [['What did you love making as a kid?', 'Drawing, building, writing, cooking?'], ['What idea keeps coming back to you?', 'Maybe it wants to be made.'], ['What would you create if no one would ever see it?', 'Freedom changes everything.'], ['Who is a creator you admire?', 'What do they do differently?'], ['What creative ideas have been on your mind?', 'What feelings do those ideas bring up?']] },
   { id: 'money', name: 'Money', icon: '🪙', qs: [['What did you spend money on recently that made you happy?', 'And what did not?'], ['What does financial security mean to you?', 'A number, a feeling, a situation?'], ['What money habit did you learn growing up?', 'Do you want to keep it?'], ['What is one experience worth saving for?', 'Why that one?'], ['Where does your money quietly leak?', 'No judgement — just notice.']] }
 ];
 
@@ -104,45 +110,25 @@ function autoTitle(text) {
 }
 
 // "Shadow reader": three follow-up questions grounded in the stream.
-const Q_TEMPLATES = [
-  k => [`What first got you thinking about ${k}?`, 'Go back to the moment it started — where were you, what happened?'],
-  k => [`How do you honestly feel about ${k}?`, 'Name the feeling first, then explain it.'],
-  k => [`What would a good next step with ${k} look like?`, 'Something small you could actually do this week.'],
-  k => [`Who else would you want to talk to about ${k}?`, 'Sharing one thought is often how connection starts.'],
-  k => [`What surprised you about ${k}?`, 'The unexpected parts are usually the ones worth keeping.'],
-  k => [`If ${k} went really well, what would be different?`, 'Picture it a month from now.'],
-  k => [`What are you avoiding saying about ${k}?`, 'You can keep this private. Just say it here.'],
-  k => [`What would you tell a friend going through the same thing with ${k}?`, 'We are often kinder to others than to ourselves.'],
-  k => [`What did ${k} teach you about yourself?`, 'Look for the lesson, not the verdict.'],
-  k => [`How will you feel about ${k} a year from now?`, 'Zoom out. Does it get bigger or smaller?'],
-  k => [`What is one thing about ${k} you are proud of?`, 'Credit yourself — even a little.']
-];
-const GENERIC_Q = [
-  ['What is on your mind right now?', 'Start anywhere. You can tidy it up later.'],
-  ['What was the best part of today?', 'Even a small moment counts.'],
-  ['What drained your energy recently?', 'Noticing it is the first step to changing it.'],
-  ['Who made your week better?', 'Maybe they would like to know.'],
-  ['What do you want more of in your life?', 'Not what you should want — what you actually want.'],
-  ['What did you do today that you did not have to?', 'Choices you make freely say a lot about you.'],
-  ['When did you last lose track of time — in a good way?', 'That is a clue to what absorbs you.']
-];
-
+const REFLECTIVE_QUESTIONS = {
+  lonely: ['When does that sense of distance feel strongest?', 'Is there someone or something you find yourself missing?', 'What does feeling understood mean to you right now?', 'What has it been like carrying this feeling?', 'When have you felt most connected in the past?'],
+  anxious: ['Which part of this feels most uncertain?', 'What thoughts keep coming back to you?', 'How does this feeling show up for you?', 'When does this worry feel strongest?', 'What feels hardest to put into words?'],
+  low: ['What feels heaviest about what you have been experiencing?', 'When did you first notice this feeling?', 'What do you wish someone understood about how this feels?', 'Is there another feeling underneath the sadness?', 'How has this feeling changed over time?'],
+  tired: ['What kind of tiredness are you feeling?', 'What has been taking up most of your emotional energy?', 'When does the exhaustion feel most noticeable?', 'Is there something you have been holding in?', 'What does it feel like to sit with this?'],
+  restless: ['What feels unsettled for you right now?', 'What is going through your mind when that feeling appears?', 'Is this feeling familiar to you?', 'What seems to be underneath the restlessness?', 'What feels difficult to express?'],
+  good: ['What made this moment meaningful to you?', 'What about this feeling would you like to remember?', 'When else have you felt something like this?', 'What does this experience reveal about what matters to you?', 'How has your perspective changed?'],
+  calm: ['What is standing out to you about this experience?', 'How did you feel in that moment?', 'What part of this would you like to understand more?', 'Is there a part of the story you have not put into words yet?', 'What does this experience mean to you?'],
+};
+const REFLECTIVE_GENERIC = ['What feels most important about what you wrote?', 'Is there another feeling mixed in with this one?', 'How has your perspective on this changed?', 'What do you wish you could put into words?', 'What would you like to be understood about this?', 'What is it like to remember this now?', 'What else feels connected to this experience?', 'How has this been affecting the way you feel?', 'What part of this has stayed with you?', 'What does this bring up for you?'];
 function followUps(stream, seed = 0) {
-  const text = stream.entries.map(e => (e.q ? e.q + ' ' : '') + (e.text || '')).join(' ');
-  const asked = new Set(stream.entries.filter(e => e.q).map(e => e.q));
-  const keys = keywords(text, 6);
-  const out = [];
-  let i = seed;
-  for (const k of keys) {
-    if (out.length === 3) break;
-    const [q, ctx] = Q_TEMPLATES[i++ % Q_TEMPLATES.length](k);
-    if (!asked.has(q)) out.push({ q, ctx });
-  }
-  for (let j = seed; out.length < 3 && j < seed + GENERIC_Q.length; j++) {
-    const [q, ctx] = GENERIC_Q[j % GENERIC_Q.length];
-    if (!asked.has(q) && !out.some(o => o.q === q)) out.push({ q, ctx });
-  }
-  return out;
+  const latest = stream.entries.filter(e => e.text?.trim()).at(-1)?.text || '';
+  if (CRISIS.test(latest)) return [];
+  const previous = stream.entries.slice(-6).map(e => e.text || '').join(' ');
+  const mood = detectMood(latest) || detectMood(previous) || 'calm';
+  const asked = new Set(stream.entries.filter(e => e.q).map(e => e.q.trim().toLowerCase()));
+  const pool = [...REFLECTIVE_QUESTIONS[mood], ...REFLECTIVE_GENERIC].filter(q => !asked.has(q.toLowerCase()));
+  const start = seed % Math.max(1, pool.length);
+  return [...pool.slice(start), ...pool.slice(0,start)].slice(0,3).map(q => ({ q, ctx: 'Only if you feel like exploring this.' }));
 }
 
 function capital(s) { return s ? s.charAt(0).toUpperCase() + s.slice(1) : s; }

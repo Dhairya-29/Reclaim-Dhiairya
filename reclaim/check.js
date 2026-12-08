@@ -24,8 +24,8 @@ assert.ok(localDraft(st, null, 'poem').title.startsWith('Poem'));
 // Shared building blocks (moods also read by the backend) load like the app does.
 const cat = JSON.parse(fs.readFileSync(__dirname + '/ideas.json', 'utf8'));
 vm.runInContext(`INTERESTS = ${JSON.stringify(cat.topics)}; MOODS = ${JSON.stringify(cat.moods)}; IDEA_PARTS = ${JSON.stringify({ pools: cat.pools, actions: cat.actions })};
-  this.Y = { generateIdeas, learnFrom, remember, memoryFilters, detectMood, CRISIS };`, ctx);
-const { generateIdeas, learnFrom, remember, memoryFilters, detectMood, CRISIS } = ctx.Y;
+  this.Y = { generateIdeas, learnFrom, remember, memoryFilters, detectMood, CRISIS, GOAL_CATS, goalForMood };`, ctx);
+const { generateIdeas, learnFrom, remember, memoryFilters, detectMood, CRISIS, GOAL_CATS, goalForMood } = ctx.Y;
 
 // Ideas are generated, valid, varied and honour filters.
 const topicIds = new Set(cat.topics.map(t => t[0]));
@@ -73,7 +73,7 @@ for (let i = 0; i < 20; i++) {
   assert.ok(!/tell me more about right/i.test(r.content));
   assert.ok(r.learned.some(n => n.key === 'indoor'), 'remembers they cannot go out');
 }
-const later = localReply('give me an idea', companion([], remember([], learnFrom('I have no money', t0), Date.now())));
+const later = localReply('give me an idea', companion([], remember([], learnFrom('I have no money', Date.now()), Date.now())));
 assert.strictEqual(ideas[later.actions[0].v].cost, 0, 'a later chat uses what was said before');
 assert.ok(localReply('I want to kill myself', companion([])).content.includes('14416'), 'crisis reply must give helpline');
 assert.ok(localReply('I keep doomscrolling reels', companion([])).actions.some(a => a.a === 'pause'));
@@ -101,3 +101,23 @@ console.log('moods ok');
   assert.ok(!chat.some(m => /tell me more about (feeling|right)/i.test(m.content)), 'no keyword echo');
 }
 console.log('no-repeat chat ok');
+
+// A selected desired outcome is a hard constraint, not just a mood weight.
+for (const goal of Object.keys(GOAL_CATS)) {
+  for (let i = 0; i < 40; i++) {
+    const list = generateIdeas({ mood:'lonely', goal, n:1, filters:{time:15,energy:1,budget:'free'} });
+    assert.strictEqual(list.length,1);
+    assert.ok(GOAL_CATS[goal].includes(list[0].cat));
+    assert.ok(list[0].dur<=15 && list[0].energy<=1 && list[0].cost===0);
+  }
+}
+assert.strictEqual(goalForMood('lonely'),'connection');
+assert.strictEqual(goalForMood('anxious'),'peace');
+const lonely = {entries:[{text:'I feel lonely and disconnected from everyone.'}]};
+const prompts = followUps(lonely);
+assert.strictEqual(prompts.length,3);
+assert.ok(prompts.some(x=>/distance|missing|understood/i.test(x.q)));
+assert.ok(prompts.every(x=>!/(?:next step|could do|should|homework)/i.test(x.q+' '+x.ctx)));
+lonely.entries.push({q:prompts[0].q,text:'I feel it most at night.'});
+assert.ok(followUps(lonely).every(x=>x.q!==prompts[0].q));
+console.log('mood goals and listening-only journal ok');

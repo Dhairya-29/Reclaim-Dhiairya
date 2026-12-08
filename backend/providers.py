@@ -61,9 +61,6 @@ class ClaudeProvider:
                 system=system,
                 messages=messages,
                 output_config={'effort': effort},
-                # If a safety classifier declines, the API retries on Anthropic's recommended fallback model.
-                betas=['server-side-fallback-2026-07-01'],
-                fallbacks='default',
             )
         except anthropic.RateLimitError as e:
             raise ProviderError('RateLimitError', busy=True) from e
@@ -95,6 +92,9 @@ class GroqProvider:
             raise ProviderError('RateLimitError', busy=True) from e
         except groq.APIError as e:
             raise ProviderError(type(e).__name__) from e
+        # Safety refusals are final, not an invitation to try a different model.
+        if getattr(r.choices[0], 'finish_reason', None) == 'content_filter' or getattr(r.choices[0].message, 'refusal', None):
+            raise Refused()
         return _require(r.choices[0].message.content)
 
 

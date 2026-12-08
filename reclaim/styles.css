@@ -300,3 +300,18 @@ input[type="range"] { width: 100%; accent-color: var(--green); height: 32px; }
 .msg .fb { display: flex; gap: 4px; margin-top: 6px; }
 .msg .fb button { min-width: 36px; min-height: 32px; border-radius: 99px; font-size: 14px; opacity: .65; transition: opacity .2s, transform .15s var(--ease); }
 .msg .fb button:active { transform: scale(.9); opacity: 1; }
+
+/* Today: a quiet, intentional choice instead of a feed. */
+.need-intro { margin: 24px 0 14px; }
+.need-intro h2 { font-size: 26px; line-height: 1.15; font-weight: 500; }
+.need-intro p { margin: 7px 0 0; }
+.need-grid { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 10px; margin-bottom: 12px; }
+.need-option { min-height: 102px; display:flex; flex-direction:column; justify-content:center; align-items:flex-start; gap:8px; border:1px solid var(--line); border-radius:16px; padding:14px; text-align:left; background:var(--surface); color:var(--ink); }
+.need-option span { font-size:24px; }
+.need-option b { font-size:15px; line-height:1.25; }
+.need-option[aria-pressed="true"] { border-color:var(--green); background:var(--sage); color:var(--green); }
+.today-context { margin: 12px 0 20px; padding: 12px 14px; background:var(--surface); border:1px solid var(--line); border-radius:14px; }
+.today-context summary { cursor:pointer; font-size:14px; }
+.today-context .label { margin-top:12px; }
+.reflect-prompt { margin: 18px 0 4px; }
+.reflect-prompt p { margin: 8px 0 12px; }
